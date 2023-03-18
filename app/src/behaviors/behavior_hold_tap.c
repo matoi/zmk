@@ -565,6 +565,7 @@ static void decide_positional_hold(struct active_hold_tap *hold_tap) {
         return; // apply flavor
     }
 
+
     // Released key is not included in positions.
     hold_tap->status = STATUS_TAP;
     return; // ignore flavor, set TAP
