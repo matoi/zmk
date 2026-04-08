@@ -1,0 +1,32 @@
+# Copyright (c) 2026 The ZMK Contributors
+# SPDX-License-Identifier: MIT
+
+description: |
+  Shift-word behavior.
+
+  While active, plain alphabetic keys are sent with Shift applied.
+  Plain numeric keys continue the behavior without being shifted.
+  Standalone modifiers also continue the behavior.
+
+  Any non-alpha, non-numeric continuation must be listed in `continue-list`.
+  Entries in `continue-list` are emitted without adding Shift.
+
+compatible: "zmk,behavior-shift-word"
+
+include: zero_param.yaml
+
+properties:
+  continue-list:
+    type: array
+    required: true
+    description: |
+      Key codes that continue shift-word without adding Shift.
+      This is typically used for navigation keys, editing keys, symbols, and
+      explicit modifier+key combos such as LC(H).
+  strict-modifiers:
+    type: boolean
+    description: |
+      When explicit modifiers are held, alphabetic and numeric keys bypass
+      the built-in continuation rules and are checked against the
+      continue-list instead. Explicitly modified keys are emitted without
+      adding Shift. Standalone modifier presses still continue.
