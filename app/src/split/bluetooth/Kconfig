@@ -90,6 +90,15 @@ config ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE
     int "Max number of key position state events to queue to send to the central"
     default 10
 
+config ZMK_SPLIT_BLE_PERIPHERAL_INPUT_QUEUE_SIZE
+    int "Max number of input events to queue to send to the central"
+    default 16
+    range 2 64
+    help
+      Input events are queued on a dedicated notification work queue so that
+      Bluetooth backpressure cannot block the input or system work queues.
+      When full, the oldest event is discarded.
+
 config BT_MAX_PAIRED
     default 1
 

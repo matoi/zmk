@@ -312,6 +312,28 @@ static int zmk_split_bt_sensor_triggered(uint8_t sensor_index,
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
+struct split_input_notification {
+    const struct bt_gatt_attr *attr;
+    struct zmk_split_input_event_payload payload;
+};
+
+K_MSGQ_DEFINE(input_event_msgq, sizeof(struct split_input_notification),
+              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_INPUT_QUEUE_SIZE, 4);
+
+static void send_input_event_callback(struct k_work *work) {
+    struct split_input_notification notification;
+
+    while (k_msgq_get(&input_event_msgq, &notification, K_NO_WAIT) == 0) {
+        int err = bt_gatt_notify(NULL, notification.attr, &notification.payload,
+                                 sizeof(notification.payload));
+        if (err) {
+            LOG_DBG("Error notifying input event: %d", err);
+        }
+    }
+}
+
+K_WORK_DEFINE(service_input_notify_work, send_input_event_callback);
+
 static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, int32_t value,
                                      bool sync) {
 
@@ -319,14 +341,30 @@ static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, i
         if (bt_uuid_cmp(split_svc.attrs[i].uuid,
                         BT_UUID_DECLARE_128(ZMK_SPLIT_BT_INPUT_EVENT_UUID)) == 0 &&
             (uint8_t)(uint32_t)split_svc.attrs[i + 2].user_data == reg) {
-            struct zmk_split_input_event_payload payload = {
-                .type = type,
-                .code = code,
-                .value = value,
-                .sync = sync ? 1 : 0,
+            struct split_input_notification notification = {
+                .attr = &split_svc.attrs[i],
+                .payload =
+                    {
+                        .type = type,
+                        .code = code,
+                        .value = value,
+                        .sync = sync ? 1 : 0,
+                    },
             };
 
-            return bt_gatt_notify(NULL, &split_svc.attrs[i], &payload, sizeof(payload));
+            int err = k_msgq_put(&input_event_msgq, &notification, K_NO_WAIT);
+            if (err == -ENOMSG) {
+                struct split_input_notification discarded;
+                k_msgq_get(&input_event_msgq, &discarded, K_NO_WAIT);
+                err = k_msgq_put(&input_event_msgq, &notification, K_NO_WAIT);
+            }
+            if (err) {
+                LOG_WRN("Failed to queue split input event: %d", err);
+                return err;
+            }
+
+            k_work_submit_to_queue(&service_work_q, &service_input_notify_work);
+            return 0;
         }
     }
     return -ENODEV;
