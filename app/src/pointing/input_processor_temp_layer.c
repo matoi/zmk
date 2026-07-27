@@ -187,7 +187,7 @@ static int handle_keycode_state_changed(const struct device *dev, const zmk_even
         return ret;
     }
 
-    LOG_DBG("Setting last_tapped_timestamp to: %d", ev->timestamp);
+    LOG_DBG("Setting last_tapped_timestamp to: %lld", ev->timestamp);
     data->state.last_tapped_timestamp = ev->timestamp;
 
     ret = k_mutex_unlock(&data->lock);
