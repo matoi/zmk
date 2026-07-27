@@ -211,41 +211,121 @@ K_THREAD_STACK_DEFINE(service_q_stack, CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_STACK_SIZ
 
 struct k_work_q service_work_q;
 
-K_MSGQ_DEFINE(position_state_msgq, sizeof(char[POS_STATE_LEN]),
-              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
-
-void send_position_state_callback(struct k_work *work) {
-    uint8_t state[POS_STATE_LEN];
-
-    while (k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[1], &state, sizeof(state));
-        if (err) {
-            LOG_DBG("Error notifying %d", err);
-        }
-    }
+enum split_notification_type {
+    SPLIT_NOTIFICATION_POSITION_STATE,
+#if ZMK_KEYMAP_HAS_SENSORS
+    SPLIT_NOTIFICATION_SENSOR_STATE,
+#endif
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+    SPLIT_NOTIFICATION_INPUT_FRAME,
+#endif
 };
 
-K_WORK_DEFINE(service_position_notify_work, send_position_state_callback);
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+struct split_input_frame {
+    const struct bt_gatt_attr *attr;
+    uint8_t event_count;
+    struct zmk_split_input_event_payload
+        events[CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_INPUT_FRAME_MAX_EVENTS];
+};
+#endif
 
-int send_position_state() {
-    int err = k_msgq_put(&position_state_msgq, position_state, K_MSEC(100));
-    if (err) {
-        switch (err) {
-        case -EAGAIN: {
-            LOG_WRN("Position state message queue full, popping first message and queueing again");
-            uint8_t discarded_state[POS_STATE_LEN];
-            k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
-            return send_position_state();
-        }
+struct split_notification {
+    enum split_notification_type type;
+    union {
+        uint8_t position_state[POS_STATE_LEN];
+#if ZMK_KEYMAP_HAS_SENSORS
+        struct sensor_event sensor_state;
+#endif
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+        struct split_input_frame input_frame;
+#endif
+    } data;
+};
+
+K_MSGQ_DEFINE(notification_msgq, sizeof(struct split_notification),
+              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_NOTIFICATION_QUEUE_SIZE, 4);
+
+static uint32_t dropped_input_frames;
+static uint32_t dropped_sensor_states;
+static uint32_t dropped_notifications_for_position;
+
+static void send_notification_callback(struct k_work *work) {
+    struct split_notification notification;
+
+    ARG_UNUSED(work);
+
+    while (k_msgq_get(&notification_msgq, &notification, K_NO_WAIT) == 0) {
+        int err = 0;
+
+        switch (notification.type) {
+        case SPLIT_NOTIFICATION_POSITION_STATE:
+            err = bt_gatt_notify(NULL, &split_svc.attrs[1], notification.data.position_state,
+                                 sizeof(notification.data.position_state));
+            break;
+#if ZMK_KEYMAP_HAS_SENSORS
+        case SPLIT_NOTIFICATION_SENSOR_STATE:
+            last_sensor_event = notification.data.sensor_state;
+            err = bt_gatt_notify(NULL, &split_svc.attrs[8], &last_sensor_event,
+                                 sizeof(last_sensor_event));
+            break;
+#endif
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+        case SPLIT_NOTIFICATION_INPUT_FRAME:
+            for (uint8_t i = 0; i < notification.data.input_frame.event_count; i++) {
+                err = bt_gatt_notify(NULL, notification.data.input_frame.attr,
+                                     &notification.data.input_frame.events[i],
+                                     sizeof(notification.data.input_frame.events[i]));
+                if (err) {
+                    break;
+                }
+            }
+            break;
+#endif
         default:
-            LOG_WRN("Failed to queue position state to send (%d)", err);
-            return err;
+            err = -ENOTSUP;
+            break;
+        }
+
+        if (err) {
+            LOG_DBG("Error notifying split event: %d", err);
         }
     }
+}
 
-    k_work_submit_to_queue(&service_work_q, &service_position_notify_work);
+K_WORK_DEFINE(service_notification_work, send_notification_callback);
 
+static int queue_notification(const struct split_notification *notification,
+                              bool preserve_position_state) {
+    int err = k_msgq_put(&notification_msgq, notification, K_NO_WAIT);
+
+    if (err == -ENOMSG && preserve_position_state) {
+        uint32_t discarded = k_msgq_num_used_get(&notification_msgq);
+        dropped_notifications_for_position += discarded;
+        k_msgq_purge(&notification_msgq);
+        err = k_msgq_put(&notification_msgq, notification, K_NO_WAIT);
+        LOG_DBG("Discarded %u queued notifications for position state (%u total)", discarded,
+                dropped_notifications_for_position);
+    }
+    if (err) {
+        return err;
+    }
+
+    k_work_submit_to_queue(&service_work_q, &service_notification_work);
     return 0;
+}
+
+static int send_position_state(void) {
+    struct split_notification notification = {
+        .type = SPLIT_NOTIFICATION_POSITION_STATE,
+    };
+    memcpy(notification.data.position_state, position_state, sizeof(position_state));
+
+    int err = queue_notification(&notification, true);
+    if (err) {
+        LOG_WRN("Failed to queue position state: %d", err);
+    }
+    return err;
 }
 
 static int zmk_split_bt_position_pressed(uint8_t position) {
@@ -259,40 +339,18 @@ static int zmk_split_bt_position_released(uint8_t position) {
 }
 
 #if ZMK_KEYMAP_HAS_SENSORS
-K_MSGQ_DEFINE(sensor_state_msgq, sizeof(struct sensor_event),
-              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
+static int send_sensor_state(struct sensor_event ev) {
+    struct split_notification notification = {
+        .type = SPLIT_NOTIFICATION_SENSOR_STATE,
+        .data = {.sensor_state = ev},
+    };
 
-void send_sensor_state_callback(struct k_work *work) {
-    while (k_msgq_get(&sensor_state_msgq, &last_sensor_event, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[8], &last_sensor_event,
-                                 sizeof(last_sensor_event));
-        if (err) {
-            LOG_DBG("Error notifying %d", err);
-        }
-    }
-};
-
-K_WORK_DEFINE(service_sensor_notify_work, send_sensor_state_callback);
-
-int send_sensor_state(struct sensor_event ev) {
-    int err = k_msgq_put(&sensor_state_msgq, &ev, K_MSEC(100));
+    int err = queue_notification(&notification, false);
     if (err) {
-        // retry...
-        switch (err) {
-        case -EAGAIN: {
-            LOG_WRN("Sensor state message queue full, popping first message and queueing again");
-            struct sensor_event discarded_state;
-            k_msgq_get(&sensor_state_msgq, &discarded_state, K_NO_WAIT);
-            return send_sensor_state(ev);
-        }
-        default:
-            LOG_WRN("Failed to queue sensor state to send (%d)", err);
-            return err;
-        }
+        dropped_sensor_states++;
+        LOG_DBG("Dropping sensor state (%u total): %d", dropped_sensor_states, err);
     }
-
-    k_work_submit_to_queue(&service_work_q, &service_sensor_notify_work);
-    return 0;
+    return err;
 }
 
 static int zmk_split_bt_sensor_triggered(uint8_t sensor_index,
@@ -312,27 +370,15 @@ static int zmk_split_bt_sensor_triggered(uint8_t sensor_index,
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
-struct split_input_notification {
-    const struct bt_gatt_attr *attr;
-    struct zmk_split_input_event_payload payload;
+#define COUNT_INPUT_SPLITS(node_id) +1
+#define INPUT_SPLIT_COUNT (0 DT_FOREACH_STATUS_OKAY(zmk_input_split, COUNT_INPUT_SPLITS))
+
+struct pending_input_frame {
+    struct split_input_frame frame;
+    bool overflowed;
 };
 
-K_MSGQ_DEFINE(input_event_msgq, sizeof(struct split_input_notification),
-              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_INPUT_QUEUE_SIZE, 4);
-
-static void send_input_event_callback(struct k_work *work) {
-    struct split_input_notification notification;
-
-    while (k_msgq_get(&input_event_msgq, &notification, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, notification.attr, &notification.payload,
-                                 sizeof(notification.payload));
-        if (err) {
-            LOG_DBG("Error notifying input event: %d", err);
-        }
-    }
-}
-
-K_WORK_DEFINE(service_input_notify_work, send_input_event_callback);
+static struct pending_input_frame pending_input_frames[INPUT_SPLIT_COUNT];
 
 static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, int32_t value,
                                      bool sync) {
@@ -341,30 +387,65 @@ static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, i
         if (bt_uuid_cmp(split_svc.attrs[i].uuid,
                         BT_UUID_DECLARE_128(ZMK_SPLIT_BT_INPUT_EVENT_UUID)) == 0 &&
             (uint8_t)(uint32_t)split_svc.attrs[i + 2].user_data == reg) {
-            struct split_input_notification notification = {
-                .attr = &split_svc.attrs[i],
-                .payload =
-                    {
+            struct pending_input_frame *pending = NULL;
+
+            for (size_t frame_index = 0; frame_index < ARRAY_SIZE(pending_input_frames);
+                 frame_index++) {
+                if (pending_input_frames[frame_index].frame.attr == &split_svc.attrs[i]) {
+                    pending = &pending_input_frames[frame_index];
+                    break;
+                }
+                if (pending == NULL && pending_input_frames[frame_index].frame.attr == NULL) {
+                    pending = &pending_input_frames[frame_index];
+                }
+            }
+            if (pending == NULL) {
+                return -ENOMEM;
+            }
+
+            if (pending->frame.attr == NULL) {
+                pending->frame.attr = &split_svc.attrs[i];
+            }
+
+            if (!pending->overflowed &&
+                pending->frame.event_count <
+                    CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_INPUT_FRAME_MAX_EVENTS) {
+                pending->frame.events[pending->frame.event_count++] =
+                    (struct zmk_split_input_event_payload){
                         .type = type,
                         .code = code,
                         .value = value,
                         .sync = sync ? 1 : 0,
-                    },
-            };
-
-            int err = k_msgq_put(&input_event_msgq, &notification, K_NO_WAIT);
-            if (err == -ENOMSG) {
-                struct split_input_notification discarded;
-                k_msgq_get(&input_event_msgq, &discarded, K_NO_WAIT);
-                err = k_msgq_put(&input_event_msgq, &notification, K_NO_WAIT);
+                    };
+            } else {
+                pending->overflowed = true;
             }
+
+            if (!sync) {
+                return 0;
+            }
+
+            int err = 0;
+            if (pending->overflowed) {
+                dropped_input_frames++;
+                err = -E2BIG;
+            } else {
+                struct split_notification notification = {
+                    .type = SPLIT_NOTIFICATION_INPUT_FRAME,
+                    .data = {.input_frame = pending->frame},
+                };
+                err = queue_notification(&notification, false);
+                if (err) {
+                    dropped_input_frames++;
+                }
+            }
+
+            *pending = (struct pending_input_frame){0};
+
             if (err) {
-                LOG_WRN("Failed to queue split input event: %d", err);
-                return err;
+                LOG_DBG("Dropping input frame (%u total): %d", dropped_input_frames, err);
             }
-
-            k_work_submit_to_queue(&service_work_q, &service_input_notify_work);
-            return 0;
+            return err;
         }
     }
     return -ENODEV;

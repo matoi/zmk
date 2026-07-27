@@ -86,18 +86,24 @@ config ZMK_SPLIT_BLE_PERIPHERAL_PRIORITY
     int "BLE split peripheral notify thread priority"
     default 5
 
-config ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE
-    int "Max number of key position state events to queue to send to the central"
-    default 10
-
-config ZMK_SPLIT_BLE_PERIPHERAL_INPUT_QUEUE_SIZE
-    int "Max number of input events to queue to send to the central"
-    default 16
-    range 2 64
+config ZMK_SPLIT_BLE_PERIPHERAL_NOTIFICATION_QUEUE_SIZE
+    int "Max number of notification frames to queue for the central"
+    default 32
+    range 2 32
     help
-      Input events are queued on a dedicated notification work queue so that
-      Bluetooth backpressure cannot block the input or system work queues.
-      When full, the oldest event is discarded.
+      Position states, sensor events, and complete input frames share one FIFO
+      so their relative ordering is retained. Thirty-two frames absorb
+      temporary transport stalls without relying on input loss for normal flow
+      control. When full, complete input frames are discarded as a final
+      recovery safeguard.
+
+config ZMK_SPLIT_BLE_PERIPHERAL_INPUT_FRAME_MAX_EVENTS
+    int "Max number of events in one split input frame"
+    default 8
+    range 2 16
+    help
+      Input events through the event marked sync are sent and discarded as one
+      indivisible frame. Frames exceeding this limit are discarded in full.
 
 config BT_MAX_PAIRED
     default 1
