@@ -247,7 +247,9 @@ K_MSGQ_DEFINE(notification_msgq, sizeof(struct split_notification),
               CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_NOTIFICATION_QUEUE_SIZE, 4);
 
 static uint32_t dropped_input_frames;
+#if ZMK_KEYMAP_HAS_SENSORS
 static uint32_t dropped_sensor_states;
+#endif
 static uint32_t dropped_notifications_for_position;
 
 static void send_notification_callback(struct k_work *work) {

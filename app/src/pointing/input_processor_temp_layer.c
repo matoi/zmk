@@ -124,6 +124,9 @@ static void layer_disable_callback(struct k_work *work) {
     struct layer_state_action action = {.layer = layer_index, .activate = false};
 
     int ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
+    if (ret < 0) {
+        LOG_WRN("Failed to queue layer %d deactivation: %d", layer_index, ret);
+    }
     k_work_submit(&layer_action_work);
 }
 
@@ -187,7 +190,7 @@ static int handle_keycode_state_changed(const struct device *dev, const zmk_even
         return ret;
     }
 
-    LOG_DBG("Setting last_tapped_timestamp to: %lld", ev->timestamp);
+    LOG_DBG("Setting last_tapped_timestamp to: %lld", (long long)ev->timestamp);
     data->state.last_tapped_timestamp = ev->timestamp;
 
     ret = k_mutex_unlock(&data->lock);
@@ -251,7 +254,10 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
         !should_quick_tap(cfg, data->state.last_tapped_timestamp, k_uptime_get())) {
         struct layer_state_action action = {.layer = param1, .activate = true};
 
-        int ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
+        ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
+        if (ret < 0) {
+            LOG_WRN("Failed to queue layer %d activation: %d", param1, ret);
+        }
         k_work_submit(&layer_action_work);
     }
 
