@@ -33,14 +33,18 @@ struct temp_layer_state {
     int64_t last_tapped_timestamp;
 };
 
+struct temp_layer_timeout {
+    struct k_work_delayable work;
+    const struct device *dev;
+    uint8_t layer;
+};
+
 struct temp_layer_data {
     const struct device *dev;
     struct k_mutex lock;
     struct temp_layer_state state;
+    struct temp_layer_timeout timeouts[MAX_LAYERS];
 };
-
-/* Static Work Queue Items */
-static struct k_work_delayable layer_disable_works[MAX_LAYERS];
 
 /* Position Search */
 static bool position_is_excluded(const struct temp_layer_config *config, uint32_t position) {
@@ -81,6 +85,7 @@ static void update_layer_state(struct temp_layer_state *state, bool activate) {
 }
 
 struct layer_state_action {
+    const struct device *dev;
     uint8_t layer;
     bool activate;
 };
@@ -90,28 +95,22 @@ K_MSGQ_DEFINE(temp_layer_action_msgq, sizeof(struct layer_state_action),
 
 static void layer_action_work_cb(struct k_work *work) {
 
-    const struct device *dev = DEVICE_DT_INST_GET(0);
-    struct temp_layer_data *data = (struct temp_layer_data *)dev->data;
-
-    int ret = k_mutex_lock(&data->lock, K_FOREVER);
-    if (ret < 0) {
-        LOG_ERR("Error locking for updating %d", ret);
-        return;
-    }
-
     struct layer_state_action action;
 
-    while (k_msgq_get(&temp_layer_action_msgq, &action, K_MSEC(10)) >= 0) {
-        if (!action.activate) {
-            if (zmk_keymap_layer_active(action.layer)) {
-                update_layer_state(&data->state, false);
-            }
-        } else {
-            update_layer_state(&data->state, true);
+    while (k_msgq_get(&temp_layer_action_msgq, &action, K_NO_WAIT) >= 0) {
+        struct temp_layer_data *data = action.dev->data;
+        int ret = k_mutex_lock(&data->lock, K_FOREVER);
+        if (ret < 0) {
+            LOG_ERR("Error locking for updating %d", ret);
+            continue;
         }
-    }
 
-    k_mutex_unlock(&data->lock);
+        // Ignore a timeout queued before this processor switched layers.
+        if (data->state.toggle_layer == action.layer) {
+            update_layer_state(&data->state, action.activate);
+        }
+        k_mutex_unlock(&data->lock);
+    }
 }
 
 static K_WORK_DEFINE(layer_action_work, layer_action_work_cb);
@@ -119,13 +118,15 @@ static K_WORK_DEFINE(layer_action_work, layer_action_work_cb);
 /* Work Queue Callback */
 static void layer_disable_callback(struct k_work *work) {
     struct k_work_delayable *d_work = k_work_delayable_from_work(work);
-    int layer_index = ARRAY_INDEX(layer_disable_works, d_work);
+    struct temp_layer_timeout *timeout =
+        CONTAINER_OF(d_work, struct temp_layer_timeout, work);
 
-    struct layer_state_action action = {.layer = layer_index, .activate = false};
+    struct layer_state_action action = {
+        .dev = timeout->dev, .layer = timeout->layer, .activate = false};
 
     int ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
     if (ret < 0) {
-        LOG_WRN("Failed to queue layer %d deactivation: %d", layer_index, ret);
+        LOG_WRN("Failed to queue layer %d deactivation: %d", timeout->layer, ret);
     }
     k_work_submit(&layer_action_work);
 }
@@ -140,7 +141,7 @@ static int handle_layer_state_changed(const struct device *dev, const zmk_event_
     if (!zmk_keymap_layer_active(zmk_keymap_layer_index_to_id(data->state.toggle_layer))) {
         LOG_DBG("Deactivating layer that was activated by this processor");
         data->state.is_active = false;
-        k_work_cancel_delayable(&layer_disable_works[data->state.toggle_layer]);
+        k_work_cancel_delayable(&data->timeouts[data->state.toggle_layer].work);
     }
     ret = k_mutex_unlock(&data->lock);
     if (ret < 0) {
@@ -252,7 +253,7 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
 
     if (!data->state.is_active &&
         !should_quick_tap(cfg, data->state.last_tapped_timestamp, k_uptime_get())) {
-        struct layer_state_action action = {.layer = param1, .activate = true};
+        struct layer_state_action action = {.dev = dev, .layer = param1, .activate = true};
 
         ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
         if (ret < 0) {
@@ -262,7 +263,7 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
     }
 
     if (param2 > 0) {
-        k_work_reschedule(&layer_disable_works[param1], K_MSEC(param2));
+        k_work_reschedule(&data->timeouts[param1].work, K_MSEC(param2));
     }
 
     k_mutex_unlock(&data->lock);
@@ -275,7 +276,9 @@ static int temp_layer_init(const struct device *dev) {
     k_mutex_init(&data->lock);
 
     for (int i = 0; i < MAX_LAYERS; i++) {
-        k_work_init_delayable(&layer_disable_works[i], layer_disable_callback);
+        data->timeouts[i].dev = dev;
+        data->timeouts[i].layer = i;
+        k_work_init_delayable(&data->timeouts[i].work, layer_disable_callback);
     }
 
     return 0;
@@ -287,19 +290,19 @@ static const struct zmk_input_processor_driver_api temp_layer_driver_api = {
 };
 
 /* Event Listeners Conditions */
-#define NEEDS_POSITION_HANDLERS(n, ...) DT_INST_PROP_HAS_IDX(n, excluded_positions, 0)
-#define NEEDS_KEYCODE_HANDLERS(n, ...) (DT_INST_PROP_OR(n, require_prior_idle_ms, 0) > 0)
+#define NEEDS_POSITION_HANDLERS(n) || DT_INST_PROP_HAS_IDX(n, excluded_positions, 0)
+#define NEEDS_KEYCODE_HANDLERS(n) || (DT_INST_PROP_OR(n, require_prior_idle_ms, 0) > 0)
 
 /* Event Handlers Registration */
 ZMK_LISTENER(processor_temp_layer, handle_event_dispatcher);
 ZMK_SUBSCRIPTION(processor_temp_layer, zmk_layer_state_changed);
 
 /* Individual Subscriptions */
-#if DT_INST_FOREACH_STATUS_OKAY_VARGS(NEEDS_POSITION_HANDLERS, ||)
+#if 0 DT_INST_FOREACH_STATUS_OKAY(NEEDS_POSITION_HANDLERS)
 ZMK_SUBSCRIPTION(processor_temp_layer, zmk_position_state_changed);
 #endif
 
-#if DT_INST_FOREACH_STATUS_OKAY_VARGS(NEEDS_KEYCODE_HANDLERS, ||)
+#if 0 DT_INST_FOREACH_STATUS_OKAY(NEEDS_KEYCODE_HANDLERS)
 ZMK_SUBSCRIPTION(processor_temp_layer, zmk_keycode_state_changed);
 #endif
 
