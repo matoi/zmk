@@ -19,3 +19,7 @@ app/.cache/
 
 # Local Zephyr build cache
 /.cache/
+/.direnv/
+/.envrc
+/firmware/
+/justfile
