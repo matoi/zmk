@@ -14,6 +14,12 @@
 firmware_dir := "firmware"
 default_board := "nice_nano_v2"
 
+# Example keyboard config and module definitions using `owner/repo[@branch]`
+# resolved under `$(ghq root)/github.com` (leave empty for upstream-only builds).
+#
+# cfg_example := "your-user/zmk-config-example/config"
+# mod_example := "urob/zmk-helpers@v0.3-branch"
+
 # Show available recipes
 default:
     @{{ just_executable() }} --list
@@ -27,6 +33,15 @@ _build target shield output_file pristine="" snippets="" config_dir="" extra_mod
         print -u2 "ZEPHYR_BASE is not set. Run inside 'nix develop' in the zmk repository."
         exit 1
     fi
+
+    resolve_path() {
+        local p="$1"
+        if [[ "$p" = /* ]]; then
+            print -r -- "$p"
+        else
+            print -r -- "$(ghq root)/github.com/${p}"
+        fi
+    }
 
     pristine_args=()
     case "{{ pristine }}" in
@@ -44,16 +59,46 @@ _build target shield output_file pristine="" snippets="" config_dir="" extra_mod
         snippet_args+=(-S "$s")
     done
 
-    extra_cmake_spec="{{ extra_cmake }}"
-    cmake_args=(
-        "-DSHIELD={{ shield }}"
-    )
+    cmake_args=("-DSHIELD={{ shield }}")
+
     if [[ -n "{{ config_dir }}" ]]; then
-        cmake_args+=("-DZMK_CONFIG={{ config_dir }}")
+        resolved_config="$(resolve_path "{{ config_dir }}")"
+        if [[ ! -d "$resolved_config" ]]; then
+            print -u2 "Config directory not found: $resolved_config"
+            exit 1
+        fi
+        cmake_args+=("-DZMK_CONFIG=${resolved_config}")
     fi
-    if [[ -n "{{ extra_modules }}" ]]; then
-        cmake_args+=("-DZMK_EXTRA_MODULES={{ extra_modules }}")
+
+    modules_spec="{{ extra_modules }}"
+    if [[ -n "$modules_spec" ]]; then
+        resolved_modules=()
+        for m in ${(z)modules_spec}; do
+            repo_part="${m%%@*}"
+            expected_branch=""
+            if [[ "$m" == *@* ]]; then
+                expected_branch="${m#*@}"
+            fi
+            mod_path="$(resolve_path "$repo_part")"
+            if [[ ! -d "$mod_path" ]]; then
+                print -u2 "Module not found: $mod_path"
+                if [[ "$repo_part" != /* ]]; then
+                    print -u2 "  Try: just setup  (or: ghq get https://github.com/$repo_part)"
+                fi
+                exit 1
+            fi
+            if [[ -n "$expected_branch" && -d "$mod_path/.git" ]]; then
+                current_branch="$(git -C "$mod_path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+                if [[ "$current_branch" != "$expected_branch" ]]; then
+                    print -u2 "⚠️  $repo_part is on '$current_branch' (expected '$expected_branch')"
+                fi
+            fi
+            resolved_modules+=("$mod_path")
+        done
+        cmake_args+=("-DZMK_EXTRA_MODULES=${(j:;:)resolved_modules}")
     fi
+
+    extra_cmake_spec="{{ extra_cmake }}"
     cmake_args+=(${(z)extra_cmake_spec})
 
     west build "${pristine_args[@]}" \
@@ -92,6 +137,106 @@ corne side="all" pristine="":
 # Example: Build Corne left half with ZMK Studio enabled
 corne-studio pristine="":
     {{ just_executable() }} _build corne_left_studio "corne_left" corne_left_studio.uf2 "{{ pristine }}" "studio-rpc-usb-uart" "" "" "-DCONFIG_ZMK_STUDIO=y"
+
+# === Module Setup & Check (for ghq-managed config/module repos) ===
+
+_sync mode target:
+    #!/usr/bin/env zsh
+    set -eu
+
+    ghq_gh="$(ghq root)/github.com"
+
+    typeset -a specs=()
+    add_keyboard() {
+        local cfg="$1" mods="$2"
+        if [[ -n "$cfg" ]]; then
+            local cfg_repo="${(j:/:)${(@s:/:)cfg}[1,2]}"
+            specs+=("$cfg_repo")
+        fi
+        specs+=(${(z)mods})
+    }
+
+    case "{{ target }}" in
+        all)
+            # Register your keyboards here, e.g.:
+            # add_keyboard "your-user/zmk-config-example/config" "urob/zmk-helpers@v0.3-branch"
+            ;;
+        *)
+            print -u2 "Unknown target '{{ target }}' (edit _sync in justfile to add your keyboards)"
+            exit 1
+            ;;
+    esac
+
+    if (( ${#specs} == 0 )); then
+        print "No external config/module repositories registered in _sync yet."
+        exit 0
+    fi
+
+    typeset -aU repo_order=()
+    typeset -A repo_branch=()
+    for s in "${specs[@]}"; do
+        [[ "$s" = /* ]] && continue
+        repo="${s%%@*}"
+        branch=""
+        if [[ "$s" == *@* ]]; then
+            branch="${s#*@}"
+        fi
+        repo_order+=("$repo")
+        if [[ -n "$branch" ]]; then
+            repo_branch[$repo]="$branch"
+        fi
+    done
+
+    integer issues=0
+    for repo in "${repo_order[@]}"; do
+        repo_dir="${ghq_gh}/${repo}"
+        expected="${repo_branch[$repo]:-}"
+
+        if [[ ! -d "$repo_dir" ]]; then
+            if [[ "{{ mode }}" == "check" ]]; then
+                print "❌ missing: ${repo}${expected:+ (@${expected})}"
+                (( issues += 1 ))
+            else
+                print "📦 Cloning ${repo}..."
+                ghq get "https://github.com/${repo}"
+                if [[ -n "$expected" ]]; then
+                    print "🔀 Checking out ${repo}@${expected}..."
+                    git -C "$repo_dir" checkout "$expected"
+                fi
+            fi
+            continue
+        fi
+
+        current="$(git -C "$repo_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || print "unknown")"
+        dirty="$(git -C "$repo_dir" status --porcelain 2>/dev/null || true)"
+
+        if [[ -n "$expected" && "$current" != "$expected" ]]; then
+            if [[ "{{ mode }}" == "check" ]]; then
+                print "⚠️  branch mismatch: ${repo} (current: ${current}, expected: ${expected})"
+                (( issues += 1 ))
+            elif [[ -n "$dirty" ]]; then
+                print "⚠️  dirty repo, skipping checkout: ${repo} (current: ${current}, expected: ${expected})"
+                (( issues += 1 ))
+            else
+                print "🔀 Switching ${repo}: ${current} -> ${expected}"
+                git -C "$repo_dir" checkout "$expected"
+            fi
+        else
+            print "✅ ${repo} (${current}${dirty:+, dirty})"
+        fi
+    done
+
+    if (( issues > 0 )); then
+        print -u2 ""
+        print -u2 "Found ${issues} issue(s)."
+        exit 1
+    fi
+
+# Clone missing config/module repos via ghq and align @branch specs
+setup target="all": (_sync "setup" target)
+
+# Check that registered config/module repos exist on expected branches (read-only)
+check target="all": (_sync "check" target)
 
 # Wait for a mounted bootloader volume and copy a built UF2 file to it
 flash firmware_path volume="NICENANO" timeout_seconds="60":
