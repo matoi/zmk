@@ -97,6 +97,7 @@
           pkgs.protobuf
           pkgs.dfu-util
           pkgs.esptool
+          pkgs.just
         ];
 
         # Keep Zephyr resolution and SDK lookup self-contained without
