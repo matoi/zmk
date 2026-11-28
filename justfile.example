@@ -1,0 +1,132 @@
+# Example local ZMK build justfile (for use inside `nix develop`).
+#
+# Copy to `justfile` (and keep `/justfile` and `/firmware` in `.git/info/exclude`
+# so personal build settings stay out of this repository):
+#
+#   printf '/justfile\n/firmware\n' >> .git/info/exclude
+#   cp justfile.example justfile
+#
+# Or, if you manage your keyboard targets in a separate repository, replace
+# the contents of your local `justfile` with a single line:
+#
+#   import '../my-zmk-local-build/justfile'
+
+firmware_dir := "firmware"
+default_board := "nice_nano_v2"
+
+# Show available recipes
+default:
+    @{{ just_executable() }} --list
+
+# Generic west build helper
+_build target shield output_file pristine="" snippets="" config_dir="" extra_modules="" extra_cmake="" board=default_board:
+    #!/usr/bin/env zsh
+    set -eu
+
+    if [[ -z "${ZEPHYR_BASE:-}" ]]; then
+        print -u2 "ZEPHYR_BASE is not set. Run inside 'nix develop' in the zmk repository."
+        exit 1
+    fi
+
+    pristine_args=()
+    case "{{ pristine }}" in
+        ""|"false"|"0") ;;
+        "pristine"|"-p"|"true"|"1") pristine_args=(-p) ;;
+        *)
+            print -u2 "Invalid pristine option: {{ pristine }} (expected: pristine | -p)"
+            exit 1
+            ;;
+    esac
+
+    snippets_spec="{{ snippets }}"
+    snippet_args=()
+    for s in ${(z)snippets_spec}; do
+        snippet_args+=(-S "$s")
+    done
+
+    extra_cmake_spec="{{ extra_cmake }}"
+    cmake_args=(
+        "-DSHIELD={{ shield }}"
+    )
+    if [[ -n "{{ config_dir }}" ]]; then
+        cmake_args+=("-DZMK_CONFIG={{ config_dir }}")
+    fi
+    if [[ -n "{{ extra_modules }}" ]]; then
+        cmake_args+=("-DZMK_EXTRA_MODULES={{ extra_modules }}")
+    fi
+    cmake_args+=(${(z)extra_cmake_spec})
+
+    west build "${pristine_args[@]}" \
+        -s app -d "build/{{ target }}" -b "{{ board }}" \
+        "${snippet_args[@]}" \
+        -- "${cmake_args[@]}"
+
+    mkdir -p "{{ firmware_dir }}"
+    cp "build/{{ target }}/zephyr/zmk.uf2" "{{ firmware_dir }}/{{ output_file }}"
+    print "✅ Built {{ firmware_dir }}/{{ output_file }}"
+
+# Example: Build Corne firmware (side: all | left | right | reset)
+corne side="all" pristine="":
+    #!/usr/bin/env zsh
+    set -eu
+    case "{{ side }}" in
+        all)
+            {{ just_executable() }} _build corne_left  "corne_left"  corne_left.uf2  "{{ pristine }}"
+            {{ just_executable() }} _build corne_right "corne_right" corne_right.uf2 "{{ pristine }}"
+            ;;
+        left)
+            {{ just_executable() }} _build corne_left "corne_left" corne_left.uf2 "{{ pristine }}"
+            ;;
+        right)
+            {{ just_executable() }} _build corne_right "corne_right" corne_right.uf2 "{{ pristine }}"
+            ;;
+        reset)
+            {{ just_executable() }} _build corne_reset "settings_reset" corne_settings_reset.uf2 "{{ pristine }}"
+            ;;
+        *)
+            print -u2 "Unknown side '{{ side }}' (expected: all | left | right | reset)"
+            exit 1
+            ;;
+    esac
+
+# Example: Build Corne left half with ZMK Studio enabled
+corne-studio pristine="":
+    {{ just_executable() }} _build corne_left_studio "corne_left" corne_left_studio.uf2 "{{ pristine }}" "studio-rpc-usb-uart" "" "" "-DCONFIG_ZMK_STUDIO=y"
+
+# Wait for a mounted bootloader volume and copy a built UF2 file to it
+flash firmware_path volume="NICENANO" timeout_seconds="60":
+    #!/usr/bin/env zsh
+    set -eu
+    firmware_path="{{ firmware_path }}"
+    volume_path="/Volumes/{{ volume }}"
+    timeout_seconds="{{ timeout_seconds }}"
+
+    if [[ ! -f "$firmware_path" ]]; then
+        print -u2 "Firmware not found: $firmware_path"
+        exit 1
+    fi
+
+    print "⏳ Waiting up to ${timeout_seconds}s for {{ volume }} to appear..."
+    integer elapsed=0
+    while [[ ! -d "$volume_path" ]]; do
+        if (( elapsed >= timeout_seconds )); then
+            print -u2 "Timed out waiting for bootloader volume: $volume_path"
+            exit 1
+        fi
+        sleep 1
+        (( elapsed += 1 ))
+    done
+
+    cp "$firmware_path" "$volume_path/${firmware_path:t}"
+    print "✅ Copied ${firmware_path:t} to ${volume_path}"
+
+# Clean Zephyr build directories
+clean-build:
+    rm -rf build
+
+# Clean output firmware directory
+clean-firmware:
+    rm -rf "{{ firmware_dir }}"
+
+# Clean build and firmware artifacts
+clean-all: clean-build clean-firmware

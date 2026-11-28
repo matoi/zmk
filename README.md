@@ -14,7 +14,7 @@ To review features, check out the [feature overview](https://zmk.dev/docs/). ZMK
 
 ## Local Nix Build Environment (`v0.3`, Apple Silicon macOS)
 
-This branch includes a self-contained Nix flake (`flake.nix` / `flake.lock`) providing Zephyr SDK 0.16.9 (`arm-zephyr-eabi`, ESP32 / ESP32-S2 / ESP32-S3, `riscv64-zephyr-elf`), Zephyr 3.5 / ZMK Studio Python dependencies, `cmake`, `ninja`, `dtc`, `gperf`, `protobuf`, `dfu-util`, and `esptool` without modifying `~/.cmake/packages/` or Homebrew.
+This branch includes a self-contained Nix flake (`flake.nix` / `flake.lock`) providing Zephyr SDK 0.16.9 (`arm-zephyr-eabi`, ESP32 / ESP32-S2 / ESP32-S3, `riscv64-zephyr-elf`), Zephyr 3.5 / ZMK Studio Python dependencies, `cmake`, `ninja`, `dtc`, `gperf`, `protobuf`, `dfu-util`, `esptool`, and `just` without modifying `~/.cmake/packages/` or Homebrew.
 
 ### First-time setup after cloning
 
@@ -50,3 +50,14 @@ west build -p -s app -d build/corne_left -b nice_nano_v2 -- -DSHIELD=corne_left
 # With ZMK Studio enabled
 west build -p -s app -d build/corne_left -b nice_nano_v2 -S studio-rpc-usb-uart -- -DSHIELD=corne_left -DCONFIG_ZMK_STUDIO=y
 ```
+
+### Optional `just` workflow
+
+`justfile.example` provides a generic template (using upstream `corne` / `nice_nano_v2`) for local multi-target builds. Keep your local `justfile` and `firmware/` output directory out of Git via `.git/info/exclude`:
+
+```sh
+printf '/justfile\n/firmware\n' >> .git/info/exclude
+cp justfile.example justfile
+```
+
+If you manage your keyboard targets in a separate repository, your local `justfile` only needs a single `import` line (e.g., `import '../my-zmk-local-build/justfile'`).
