@@ -380,7 +380,7 @@ struct pending_input_frame {
     bool overflowed;
 };
 
-static struct pending_input_frame pending_input_frames[INPUT_SPLIT_COUNT];
+static struct pending_input_frame pending_input_frames[MAX(INPUT_SPLIT_COUNT, 1)];
 
 static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, int32_t value,
                                      bool sync) {
