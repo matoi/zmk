@@ -106,13 +106,47 @@ ZMK_SUBSCRIPTION(behavior_shift_word, zmk_keycode_state_changed);
 #define GET_DEV(inst) DEVICE_DT_INST_GET(inst),
 static const struct device *devs[] = {DT_INST_FOREACH_STATUS_OKAY(GET_DEV)};
 
+static bool mod_pair_satisfied(zmk_mod_flags_t required, zmk_mod_flags_t actual,
+                               zmk_mod_flags_t pair_mask) {
+    if ((required & pair_mask) == 0) {
+        return true;
+    }
+    return (actual & pair_mask) != 0;
+}
+
+static bool key_list_modifiers_match(zmk_mod_flags_t required, zmk_mod_flags_t actual,
+                                     bool strict_modifiers) {
+    /* Treat left/right variants of the same modifier symmetrically so keys
+     * such as UNDERSCORE (encoded as LS(MINUS)) match right-Shift + MINUS. */
+    if (!mod_pair_satisfied(required, actual, MOD_LSFT | MOD_RSFT) ||
+        !mod_pair_satisfied(required, actual, MOD_LCTL | MOD_RCTL) ||
+        !mod_pair_satisfied(required, actual, MOD_LALT | MOD_RALT) ||
+        !mod_pair_satisfied(required, actual, MOD_LGUI | MOD_RGUI)) {
+        return false;
+    }
+    if (strict_modifiers) {
+        /* Reject unrequested non-Shift modifiers (e.g. Ctrl+- / Cmd+-) even
+         * when the continue-list entry itself specifies no modifiers. */
+        if ((required & (MOD_LCTL | MOD_RCTL)) == 0 && (actual & (MOD_LCTL | MOD_RCTL)) != 0) {
+            return false;
+        }
+        if ((required & (MOD_LALT | MOD_RALT)) == 0 && (actual & (MOD_LALT | MOD_RALT)) != 0) {
+            return false;
+        }
+        if ((required & (MOD_LGUI | MOD_RGUI)) == 0 && (actual & (MOD_LGUI | MOD_RGUI)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool key_list_contains(const struct key_list *list, uint16_t usage_page, zmk_key_t usage_id,
-                              zmk_mod_flags_t modifiers) {
+                              zmk_mod_flags_t modifiers, bool strict_modifiers) {
     for (int i = 0; i < list->size; i++) {
         const struct zmk_key_param *key = &list->keys[i];
 
         if (key->page == usage_page && key->id == usage_id &&
-            (key->modifiers & modifiers) == key->modifiers) {
+            key_list_modifiers_match(key->modifiers, modifiers, strict_modifiers)) {
             return true;
         }
     }
@@ -156,7 +190,8 @@ static bool shift_word_should_continue(const struct behavior_shift_word_config *
         return true;
     }
 
-    return key_list_contains(config->continue_keys, ev->usage_page, ev->keycode, modifiers);
+    return key_list_contains(config->continue_keys, ev->usage_page, ev->keycode, modifiers,
+                             config->strict_modifiers);
 }
 
 static bool shift_word_should_apply_shift(struct zmk_keycode_state_changed *ev) {
@@ -182,12 +217,14 @@ static int shift_word_keycode_state_changed_listener(const zmk_event_t *eh) {
             continue;
         }
 
+        bool should_continue = shift_word_should_continue(config, ev);
+
         if (shift_word_should_apply_shift(ev)) {
             LOG_DBG("Enhancing usage 0x%02X with modifiers: 0x%02X", ev->keycode, MOD_LSFT);
             ev->implicit_modifiers |= MOD_LSFT;
         }
 
-        if (!shift_word_should_continue(config, ev)) {
+        if (!should_continue) {
             LOG_DBG("Deactivating shift_word for 0x%02X - 0x%02X", ev->usage_page, ev->keycode);
             deactivate_shift_word(dev);
         }
