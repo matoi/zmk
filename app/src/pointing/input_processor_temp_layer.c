@@ -105,9 +105,15 @@ static void layer_action_work_cb(struct k_work *work) {
             continue;
         }
 
-        // Ignore a timeout queued before this processor switched layers.
-        if (data->state.toggle_layer == action.layer) {
-            update_layer_state(&data->state, action.activate);
+        if (action.activate) {
+            if (data->state.is_active && data->state.toggle_layer != action.layer) {
+                update_layer_state(&data->state, false);
+            }
+            data->state.toggle_layer = action.layer;
+            update_layer_state(&data->state, true);
+        } else if (data->state.toggle_layer == action.layer) {
+            // Ignore a timeout queued before this processor switched layers.
+            update_layer_state(&data->state, false);
         }
         k_mutex_unlock(&data->lock);
     }
@@ -138,7 +144,8 @@ static int handle_layer_state_changed(const struct device *dev, const zmk_event_
     if (ret < 0) {
         return ret;
     }
-    if (!zmk_keymap_layer_active(zmk_keymap_layer_index_to_id(data->state.toggle_layer))) {
+    if (data->state.is_active &&
+        !zmk_keymap_layer_active(zmk_keymap_layer_index_to_id(data->state.toggle_layer))) {
         LOG_DBG("Deactivating layer that was activated by this processor");
         data->state.is_active = false;
         k_work_cancel_delayable(&data->timeouts[data->state.toggle_layer].work);
@@ -249,10 +256,16 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
 
     const struct temp_layer_config *cfg = dev->config;
 
-    data->state.toggle_layer = param1;
+    bool switching_layer = data->state.is_active && data->state.toggle_layer != param1;
+    bool should_activate =
+        (!data->state.is_active || switching_layer) &&
+        !should_quick_tap(cfg, data->state.last_tapped_timestamp, k_uptime_get());
 
-    if (!data->state.is_active &&
-        !should_quick_tap(cfg, data->state.last_tapped_timestamp, k_uptime_get())) {
+    if (should_activate) {
+        if (switching_layer) {
+            k_work_cancel_delayable(&data->timeouts[data->state.toggle_layer].work);
+        }
+
         struct layer_state_action action = {.dev = dev, .layer = param1, .activate = true};
 
         ret = k_msgq_put(&temp_layer_action_msgq, &action, K_MSEC(10));
@@ -262,7 +275,7 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
         k_work_submit(&layer_action_work);
     }
 
-    if (param2 > 0) {
+    if (param2 > 0 && (!switching_layer || should_activate)) {
         k_work_reschedule(&data->timeouts[param1].work, K_MSEC(param2));
     }
 
